@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>EG Performance Solutions · Drive Uploader</title>
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet"/>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{background:#120A24;font-family:'Nunito',sans-serif;}
+    select option{background:#1A0A35;}
+    ::-webkit-scrollbar{width:4px;}
+    ::-webkit-scrollbar-thumb{background:#7FE62033;border-radius:4px;}
+    @keyframes fadeUp{from{opacity:0;transform:translateY(16px);}to{opacity:1;transform:translateY(0);}}
+    @keyframes spin{to{transform:rotate(360deg);}}
+    @keyframes pulse{0%,100%{opacity:1;}50%{opacity:0.3;}}
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback, useRef } = React;
+
+const MONTHS = ["ENERO","FEBRERO","MARZO","ABRIL","MAYO","JUNIO","JULIO","AGOSTO","SEPTIEMBRE","OCTUBRE","NOVIEMBRE","DICIEMBRE"];
+const FOLDERS = ["GUIAS","SUNAT","VENTAS","SUELDOS","COMPRAS"];
+const OWNER_NAME = "GABRIELA ALEJANDRA TALAVERA HERRERA";
+const ROOT_FOLDER = "2026-NEGOCIO REPUESTOS";
+const GOOGLE_CLIENT_ID = "183870525755-919abp86jacdbi635qkf0inivh5lq3r7.apps.googleusercontent.com";
+
+function currentMonth(){ return MONTHS[new Date().getMonth()]; }
+function todayISO(){ return new Date().toISOString().split("T")[0]; }
+
+function buildSmartFilename(contraparte, fecha, monto, originalName){
+  const ext = originalName.includes(".") ? "."+originalName.split(".").pop() : "";
+  const safe = (s) => (s||"").replace(/[\/\\:*?"<>|]/g,"-").trim();
+  return [safe(contraparte)||"SIN-NOMBRE", safe(fecha)||todayISO(), safe(monto)||"SIN-MONTO"].join(" - ")+ext;
+}
+
+function fileToBase64(file){
+  return new Promise((res,rej)=>{
+    const r = new FileReader();
+    r.onload = ()=>res(r.result.split(",")[1]);
+    r.onerror = ()=>rej(new Error("Read failed"));
+    r.readAsDataURL(file);
+  });
+}
+
+async function analyzeWithClaude(file){
+  const isImage = file.type.startsWith("image/");
+  const isPDF = file.type==="application/pdf";
+  let content;
+  if(isImage||isPDF){
+    const b64 = await fileToBase64(file);
+    content = [
+      isPDF ? {type:"document",source:{type:"base64",media_type:file.type,data:b64}}
+            : {type:"image",source:{type:"base64",media_type:file.type,data:b64}},
+      {type:"text",text:`Analiza este documento. La propietaria es ${OWNER_NAME}. Responde SOLO JSON sin backticks:
+{"carpeta":"<GUIAS|SUNAT|VENTAS|SUELDOS|COMPRAS>","mes":"<MES mayúsculas>","contraparte":"<cliente o proveedor>","fecha":"<YYYY-MM-DD>","monto":"<ej: S/ 1,250.00>","confianza":<0-100>}
+Mes actual si no hay fecha: ${currentMonth()}. Fecha hoy si no hay: ${todayISO()}.`}
+    ];
+  } else {
+    content = [{type:"text",text:`Archivo: "${file.name}", tipo:"${file.type}". Responde SOLO JSON sin backticks:
+{"carpeta":"<GUIAS|SUNAT|VENTAS|SUELDOS|COMPRAS>","mes":"<MES mayúsculas>","contraparte":null,"fecha":"${todayISO()}","monto":null,"confianza":<0-100>}`}];
+  }
+  const resp = await fetch("https://api.anthropic.com/v1/messages",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:1000,messages:[{role:"user",content}]})
+  });
+  const data = await resp.json();
+  const raw = data.content.map(i=>i.text||"").join("");
+  return JSON.parse(raw.replace(/```json|```/g,"").trim());
+}
+
+async function signInGoogle(){
+  return new Promise((resolve,reject)=>{
+    const redirectUri = window.location.origin;
+    const url = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${GOOGLE_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=token&scope=${encodeURIComponent("https://www.googleapis.com/auth/drive")}&prompt=select_account`;
+    const w = window.open(url,"google_auth","width=500,height=600,left=200,top=100");
+    const timer = setInterval(()=>{
+      try{
+        if(w.closed){clearInterval(timer);reject(new Error("Ventana cerrada"));return;}
+        const hash = w.location.hash;
+        if(hash&&hash.includes("access_token")){
+          clearInterval(timer);
+          const params = new URLSearchParams(hash.substring(1));
+          const token = params.get("access_token");
+          window.__driveToken = token;
+          w.close();
+          resolve(token);
+        }
+      }catch(e){}
+    },500);
+  });
+}
+
+async function createFolderIfNotExists(token,name,parentId){
+  const q = `name='${name}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+  const r = await fetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)`,{headers:{Authorization:`Bearer ${token}`}});
+  const d = await r.json();
+  if(d.files?.length) return d.files[0].id;
+  const cr = await fetch("https://www.googleapis.com/drive/v3/files",{
+    method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+    body:JSON.stringify({name,mimeType:"application/vnd.google-apps.folder",parents:[parentId]})
+  });
+  return (await cr.json()).id;
+}
+
+async function uploadToDrive(token,file,smartName,mes,carpeta){
+  const rootRes = await fetch("https://www.googleapis.com/drive/v3/files/root?fields=id",{headers:{Authorization:`Bearer ${token}`}});
+  const {id:rootId} = await rootRes.json();
+  const yearId  = await createFolderIfNotExists(token,ROOT_FOLDER,rootId);
+  const monthId = await createFolderIfNotExists(token,mes,yearId);
+  const subId   = await createFolderIfNotExists(token,carpeta,monthId);
+  const meta = JSON.stringify({name:smartName,parents:[subId]});
+  const form = new FormData();
+  form.append("metadata",new Blob([meta],{type:"application/json"}));
+  form.append("file",file);
+  const res = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",{
+    method:"POST",headers:{Authorization:`Bearer ${token}`},body:form
+  });
+  return res.json();
+}
+
+function EGLogo(){
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:12}}>
+      <div style={{width:54,height:54,borderRadius:14,background:"linear-gradient(135deg,#5B2D8E 0%,#3A1A6E 100%)",border:"2px solid #7FE620",display:"flex",alignItems:"center",justifyContent:"center",boxShadow:"0 0 20px rgba(127,230,32,0.25)"}}>
+        <span style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:26,color:"#fff",letterSpacing:2}}>EG</span>
+      </div>
+      <div>
+        <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:20,letterSpacing:3,color:"#fff",lineHeight:1}}>
+          EG <span style={{color:"#7FE620"}}>Performance</span> Solutions
+        </div>
+        <div style={{fontSize:10,color:"rgba(200,210,255,0.45)",letterSpacing:2.5,textTransform:"uppercase",marginTop:2}}>Gestor de Archivos · Drive</div>
+      </div>
+    </div>
+  );
+}
+
+function InfoRow({icon,label,value,editable,options,onChange}){
+  return(
+    <div style={{display:"flex",alignItems:"center",gap:12,padding:"9px 0",borderBottom:"1px solid rgba(255,255,255,0.05)"}}>
+      <span style={{fontSize:15,width:24,textAlign:"center"}}>{icon}</span>
+      <span style={{fontSize:10,color:"rgba(200,210,255,0.4)",width:90,textTransform:"uppercase",letterSpacing:1.5,fontWeight:700}}>{label}</span>
+      {editable&&options?(
+        <select value={value||""} onChange={e=>onChange(e.target.value)} style={{flex:1,background:"rgba(127,230,32,0.08)",border:"1px solid rgba(127,230,32,0.3)",color:"#7FE620",borderRadius:8,padding:"5px 10px",fontFamily:"'Nunito',sans-serif",fontSize:13,fontWeight:700,cursor:"pointer"}}>
+          {options.map(o=><option key={o} value={o}>{o}</option>)}
+        </select>
+      ):(
+        <span style={{flex:1,color:value?"#E8ECF8":"rgba(200,210,255,0.25)",fontSize:13}}>{value||"—"}</span>
+      )}
+    </div>
+  );
+}
+
+function App(){
+  const [driveToken,setDriveToken] = useState(null);
+  const [connecting,setConnecting] = useState(false);
+  const [file,setFile] = useState(null);
+  const [analysis,setAnalysis] = useState(null);
+  const [analyzing,setAnalyzing] = useState(false);
+  const [uploading,setUploading] = useState(false);
+  const [uploaded,setUploaded] = useState(null);
+  const [error,setError] = useState(null);
+  const [editCarpeta,setEditCarpeta] = useState(null);
+  const [editMes,setEditMes] = useState(null);
+  const [drag,setDrag] = useState(false);
+  const inputRef = useRef();
+
+  const reset = ()=>{setFile(null);setAnalysis(null);setUploaded(null);setError(null);setEditCarpeta(null);setEditMes(null);};
+
+  const handleConnect = async()=>{
+    setConnecting(true);setError(null);
+    try{const token=await signInGoogle();setDriveToken(token);}
+    catch(e){setError("No se pudo conectar: "+e.message);}
+    finally{setConnecting(false);}
+  };
+
+  const handleFile = async(f)=>{
+    if(!f)return;
+    setFile(f);setAnalysis(null);setUploaded(null);setError(null);
+    setAnalyzing(true);
+    try{
+      const r=await analyzeWithClaude(f);
+      setAnalysis(r);setEditCarpeta(r.carpeta||FOLDERS[0]);setEditMes(r.mes||currentMonth());
+    }catch(e){setError("No se pudo analizar: "+e.message);}
+    finally{setAnalyzing(false);}
+  };
+
+  const handleUpload = async()=>{
+    if(!driveToken){await handleConnect();return;}
+    setUploading(true);setError(null);
+    try{
+      const smartName=buildSmartFilename(analysis?.contraparte,analysis?.fecha,analysis?.monto,file.name);
+      const result=await uploadToDrive(driveToken,file,smartName,editMes,editCarpeta);
+      setUploaded({...result,smartName});
+    }catch(e){setError("Error al subir: "+e.message);}
+    finally{setUploading(false);}
+  };
+
+  const smartName = analysis ? buildSmartFilename(analysis.contraparte,analysis.fecha,analysis.monto,file?.name||"") : null;
+  const confColor = analysis?(analysis.confianza>=80?"#7FE620":analysis.confianza>=50?"#F0A500":"#E63946"):"#7FE620";
+
+  const card = {background:"linear-gradient(135deg,rgba(40,18,80,0.95) 0%,rgba(20,12,50,0.98) 100%)",border:"1px solid rgba(127,230,32,0.18)",borderRadius:20,padding:"20px 22px",marginBottom:16,boxShadow:"0 8px 40px rgba(0,0,0,0.5)"};
+
+  return(
+    <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#120A24 0%,#1A0A35 40%,#0D1528 100%)",display:"flex",alignItems:"center",justifyContent:"center",padding:"24px 16px",position:"relative",overflow:"hidden"}}>
+      <div style={{position:"fixed",inset:0,pointerEvents:"none",backgroundImage:"linear-gradient(rgba(127,230,32,0.025) 1px,transparent 1px),linear-gradient(90deg,rgba(127,230,32,0.025) 1px,transparent 1px)",backgroundSize:"44px 44px",zIndex:0}}/>
+      <div style={{position:"fixed",top:"-10%",right:"-5%",width:500,height:500,borderRadius:"50%",background:"radial-gradient(circle,rgba(91,45,142,0.2) 0%,transparent 65%)",pointerEvents:"none",zIndex:0}}/>
+      <div style={{position:"fixed",bottom:"-10%",left:"-5%",width:400,height:400,borderRadius:"50%",background:"radial-gradient(circle,rgba(127,230,32,0.07) 0%,transparent 65%)",pointerEvents:"none",zIndex:0}}/>
+
+      <div style={{position:"relative",zIndex:1,width:"100%",maxWidth:480,animation:"fadeUp 0.5s ease"}}>
+
+        {/* HEADER */}
+        <div style={{...card,border:"1px solid rgba(127,230,32,0.2)"}}>
+          <EGLogo/>
+          <div style={{marginTop:14,paddingTop:12,borderTop:"1px solid rgba(255,255,255,0.06)",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+            <span style={{fontSize:10,color:"rgba(200,210,255,0.4)",fontWeight:700}}>📁 {ROOT_FOLDER}</span>
+            {driveToken
+              ? <span style={{background:"rgba(127,230,32,0.12)",border:"1px solid rgba(127,230,32,0.3)",color:"#7FE620",borderRadius:6,padding:"2px 10px",fontSize:10,fontWeight:800}}>✓ DRIVE CONECTADO</span>
+              : <span style={{background:"rgba(230,57,70,0.1)",border:"1px solid rgba(230,57,70,0.3)",color:"#E63946",borderRadius:6,padding:"2px 10px",fontSize:10,fontWeight:800}}>SIN CONEXIÓN</span>
+            }
+          </div>
+        </div>
+
+        {/* CONNECT */}
+        {!driveToken&&(
+          <div style={card}>
+            <div style={{textAlign:"center",marginBottom:16}}>
+              <div style={{fontSize:32,marginBottom:8}}>🔗</div>
+              <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:16,color:"#fff",letterSpacing:3,marginBottom:4}}>CONECTA TU GOOGLE DRIVE</div>
+              <div style={{fontSize:12,color:"rgba(200,210,255,0.45)",lineHeight:1.6}}>Inicia sesión con <strong style={{color:"#E8ECF8"}}>performancesolutionse@gmail.com</strong></div>
+            </div>
+            <button onClick={handleConnect} disabled={connecting} style={{display:"flex",alignItems:"center",justifyContent:"center",gap:10,width:"100%",padding:"13px 20px",background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",borderRadius:12,color:"#fff",fontSize:14,fontFamily:"'Nunito',sans-serif",fontWeight:700,cursor:connecting?"not-allowed":"pointer",transition:"all 0.2s"}}>
+              {connecting
+                ? <div style={{width:18,height:18,border:"2px solid rgba(255,255,255,0.2)",borderTop:"2px solid #7FE620",borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>
+                : <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20H24v8h11.3C33.6 33.1 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3 0 5.7 1.1 7.8 2.9l5.7-5.7C34.1 6.5 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20c11 0 20-8 20-20 0-1.3-.1-2.7-.4-4z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.5 15.1 18.9 12 24 12c3 0 5.7 1.1 7.8 2.9l5.7-5.7C34.1 6.5 29.3 4 24 4 16.3 4 9.7 8.4 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-1.9 13.5-5l-6.2-5.2C29.4 35.6 26.8 36 24 36c-5.2 0-9.6-2.8-11.3-7l-6.5 5C9.6 39.5 16.3 44 24 44z"/><path fill="#1976D2" d="M43.6 20H24v8h11.3c-.8 2.2-2.3 4.1-4.2 5.4l6.2 5.2C40.8 35.5 44 30.2 44 24c0-1.3-.1-2.7-.4-4z"/></svg>
+              }
+              {connecting?"Conectando...":"Conectar con Google Drive"}
+            </button>
+          </div>
+        )}
+
+        {/* DROPZONE */}
+        {!uploaded&&(
+          <div style={card}>
+            <div
+              onClick={()=>!analyzing&&!uploading&&inputRef.current.click()}
+              onDragOver={e=>{e.preventDefault();setDrag(true);}}
+              onDragLeave={()=>setDrag(false)}
+              onDrop={e=>{e.preventDefault();setDrag(false);handleFile(e.dataTransfer.files[0]);}}
+              style={{border:`2px dashed ${drag?"#7FE620":"rgba(127,230,32,0.25)"}`,borderRadius:14,padding:"36px 20px",textAlign:"center",cursor:"pointer",background:drag?"rgba(127,230,32,0.05)":"rgba(127,230,32,0.02)",transition:"all 0.25s ease"}}
+            >
+              <div style={{fontSize:38,marginBottom:10}}>📂</div>
+              <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:16,color:"#7FE620",letterSpacing:3,marginBottom:5}}>ARRASTRA TU ARCHIVO AQUÍ</div>
+              <div style={{fontSize:12,color:"rgba(200,210,255,0.35)"}}>o haz clic · PDF, imagen, Excel, Word...</div>
+              <input ref={inputRef} type="file" style={{display:"none"}} onChange={e=>handleFile(e.target.files[0])}/>
+            </div>
+            {file&&(
+              <div style={{marginTop:14,background:"rgba(127,230,32,0.06)",border:"1px solid rgba(127,230,32,0.15)",borderRadius:10,padding:"10px 14px",display:"flex",alignItems:"center",gap:10}}>
+                <span style={{fontSize:20}}>📄</span>
+                <div style={{flex:1,overflow:"hidden"}}>
+                  <div style={{fontSize:10,color:"rgba(200,210,255,0.4)",letterSpacing:1.5,textTransform:"uppercase",marginBottom:2,fontWeight:700}}>Archivo seleccionado</div>
+                  <div style={{fontSize:12,color:"#E8ECF8",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",fontWeight:600}}>{file.name}</div>
+                </div>
+                <span style={{fontSize:11,color:"rgba(200,210,255,0.35)"}}>{(file.size/1024).toFixed(1)} KB</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ANALYZING */}
+        {analyzing&&(
+          <div style={{...card,textAlign:"center"}}>
+            <div style={{width:48,height:48,border:"3px solid rgba(127,230,32,0.15)",borderTop:"3px solid #7FE620",borderRadius:"50%",margin:"0 auto 16px",animation:"spin 0.9s linear infinite"}}/>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:16,color:"#7FE620",letterSpacing:3,animation:"pulse 1.4s ease infinite"}}>ANALIZANDO CON IA...</div>
+            <div style={{fontSize:11,color:"rgba(200,210,255,0.35)",marginTop:6}}>detectando carpeta · mes · contraparte · monto</div>
+          </div>
+        )}
+
+        {/* RESULT */}
+        {analysis&&!uploaded&&(
+          <div style={{...card,border:"1px solid rgba(127,230,32,0.25)",animation:"fadeUp 0.35s ease"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+              <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:14,color:"rgba(200,210,255,0.7)",letterSpacing:3}}>RESULTADO IA</div>
+              <div style={{display:"flex",alignItems:"center",gap:7}}>
+                <div style={{width:7,height:7,borderRadius:"50%",background:confColor,boxShadow:`0 0 8px ${confColor}`}}/>
+                <span style={{fontSize:11,color:confColor,fontWeight:800}}>{analysis.confianza}% confianza</span>
+              </div>
+            </div>
+            <div style={{background:"linear-gradient(135deg,rgba(127,230,32,0.08) 0%,rgba(127,230,32,0.03) 100%)",border:"1px solid rgba(127,230,32,0.3)",borderRadius:12,padding:"12px 16px",marginBottom:16}}>
+              <div style={{fontSize:10,color:"#7FE620",letterSpacing:2,textTransform:"uppercase",marginBottom:6,fontWeight:800}}>📝 Se guardará como</div>
+              <div style={{fontSize:13,fontWeight:700,color:"#E8ECF8",wordBreak:"break-all",lineHeight:1.5}}>{smartName}</div>
+            </div>
+            <div style={{background:"rgba(0,0,0,0.2)",borderRadius:10,padding:"10px 14px",marginBottom:14,border:"1px solid rgba(255,255,255,0.04)"}}>
+              <div style={{fontSize:10,color:"rgba(200,210,255,0.35)",letterSpacing:2,textTransform:"uppercase",marginBottom:4,fontWeight:700}}>Ruta destino</div>
+              <div style={{fontSize:11,fontWeight:700,color:"#7FE620"}}>{ROOT_FOLDER} → {editMes} → {editCarpeta}</div>
+            </div>
+            <InfoRow icon="📁" label="Carpeta" value={editCarpeta} editable={true} options={FOLDERS} onChange={setEditCarpeta}/>
+            <InfoRow icon="📅" label="Mes" value={editMes} editable={true} options={MONTHS} onChange={setEditMes}/>
+            <InfoRow icon="👤" label="Contraparte" value={analysis.contraparte}/>
+            <InfoRow icon="🗓️" label="Fecha" value={analysis.fecha}/>
+            <InfoRow icon="💰" label="Monto" value={analysis.monto}/>
+            <div style={{display:"flex",gap:10,marginTop:20}}>
+              <button onClick={reset} style={{flex:1,padding:"12px",background:"transparent",border:"1px solid rgba(200,210,255,0.15)",borderRadius:12,color:"rgba(200,210,255,0.5)",fontFamily:"'Nunito',sans-serif",fontSize:12,fontWeight:800,letterSpacing:1.5,cursor:"pointer"}}>CANCELAR</button>
+              <button onClick={handleUpload} disabled={uploading} style={{flex:2,padding:"12px",background:uploading?"rgba(127,230,32,0.15)":"linear-gradient(135deg,#6BC515,#4A9010)",border:"none",borderRadius:12,color:uploading?"#7FE620":"#fff",fontFamily:"'Nunito',sans-serif",fontSize:13,fontWeight:800,letterSpacing:1,cursor:uploading?"not-allowed":"pointer",display:"flex",alignItems:"center",justifyContent:"center",gap:8,boxShadow:uploading?"none":"0 4px 20px rgba(107,197,21,0.3)"}}>
+                {uploading?<><div style={{width:14,height:14,border:"2px solid rgba(127,230,32,0.3)",borderTop:"2px solid #7FE620",borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>SUBIENDO...</>:"⬆ SUBIR A DRIVE"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* SUCCESS */}
+        {uploaded&&(
+          <div style={{...card,border:"1px solid rgba(127,230,32,0.4)",textAlign:"center",boxShadow:"0 0 60px rgba(127,230,32,0.12)",animation:"fadeUp 0.4s ease"}}>
+            <div style={{fontSize:56,marginBottom:14}}>✅</div>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:20,color:"#7FE620",letterSpacing:3,marginBottom:14}}>¡ARCHIVO SUBIDO!</div>
+            <div style={{background:"rgba(127,230,32,0.07)",border:"1px solid rgba(127,230,32,0.2)",borderRadius:12,padding:"12px 16px",marginBottom:14,textAlign:"left"}}>
+              <div style={{fontSize:10,color:"rgba(200,210,255,0.4)",letterSpacing:2,textTransform:"uppercase",marginBottom:5,fontWeight:700}}>Guardado como</div>
+              <div style={{fontSize:13,fontWeight:700,color:"#E8ECF8",wordBreak:"break-all",lineHeight:1.5}}>{uploaded.smartName}</div>
+            </div>
+            <div style={{fontSize:11,fontWeight:700,color:"rgba(127,230,32,0.6)",marginBottom:22}}>{ROOT_FOLDER} → {editMes} → {editCarpeta}</div>
+            {uploaded.webViewLink&&<a href={uploaded.webViewLink} target="_blank" rel="noopener noreferrer" style={{display:"inline-block",marginBottom:18,padding:"9px 22px",background:"rgba(127,230,32,0.1)",border:"1px solid rgba(127,230,32,0.3)",borderRadius:10,color:"#7FE620",fontSize:12,textDecoration:"none",fontWeight:800,letterSpacing:1.5}}>VER EN DRIVE →</a>}
+            <div><button onClick={reset} style={{padding:"12px 36px",background:"linear-gradient(135deg,#6BC515,#4A9010)",border:"none",borderRadius:12,color:"#fff",fontFamily:"'Nunito',sans-serif",fontSize:13,fontWeight:800,letterSpacing:1,cursor:"pointer",boxShadow:"0 4px 20px rgba(107,197,21,0.3)"}}>SUBIR OTRO ARCHIVO</button></div>
+          </div>
+        )}
+
+        {error&&(
+          <div style={{background:"rgba(230,57,70,0.08)",border:"1px solid rgba(230,57,70,0.3)",borderRadius:10,padding:"12px 16px",marginBottom:14,color:"#E63946",fontSize:13,display:"flex",gap:10,alignItems:"flex-start",fontWeight:600}}>
+            <span>⚠️</span><span>{error}</span>
+          </div>
+        )}
+
+        <div style={{textAlign:"center",marginTop:8}}>
+          <span style={{fontSize:10,color:"rgba(200,210,255,0.15)",letterSpacing:2,textTransform:"uppercase",fontWeight:700}}>EG Performance Solutions · Drive Uploader v3</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
